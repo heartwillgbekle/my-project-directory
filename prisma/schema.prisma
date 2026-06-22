@@ -1,0 +1,44 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Pet {
+  id          String  @id @default(uuid())
+  name        String
+  species     Species
+  breed       String?
+  age         Int
+  sex         Sex
+  size        Size
+  description String?
+  imageUrl    String?
+}
+
+enum Species {
+  dog
+  cat
+  rabbit
+  bird
+  other
+}
+
+enum Sex {
+  male
+  female
+  unknown
+}
+
+enum Size {
+  small
+  medium
+  large
+}

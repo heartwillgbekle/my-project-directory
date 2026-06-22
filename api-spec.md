@@ -304,6 +304,17 @@ Response includes a `Location: /pets/:id` header and the created pet:
 }
 ```
 
+**Error — `400 Bad Request`** (request body missing or unparseable, OR no writable fields supplied)
+
+```json
+{
+  "error": {
+    "code": "EMPTY_UPDATE",
+    "message": "Request body must include at least one writable field"
+  }
+}
+```
+
 **Error — `422 Unprocessable Entity`** (e.g. `species` is not one of the allowed values)
 
 ```json
@@ -314,6 +325,24 @@ Response includes a `Location: /pets/:id` header and the created pet:
   }
 }
 ```
+
+### Validation Rules — `PUT /pets/:id`
+
+Partial-update semantics: **no field is required on update**. Validation only fires for fields that are present in the request body. Fields not in the body are left unchanged.
+
+| Field | Rule when present | Failure status |
+| --- | --- | --- |
+| `name` | non-empty string after trim, ≤ 60 chars | `422` if wrong type / empty / out of length bounds |
+| `species` | one of `dog`, `cat`, `rabbit`, `bird`, `other` | `422` if not in the enum |
+| `age` | integer, `0` ≤ `age` ≤ `30` | `422` if wrong type / out of range |
+| `sex` | one of `male`, `female`, `unknown` | `422` if not in the enum |
+| `size` | one of `small`, `medium`, `large` | `422` if not in the enum |
+| `breed` | string, ≤ 60 chars (use `""` or `null` to clear) | `422` if wrong type / too long |
+| `description` | string, ≤ 1000 chars (use `""` or `null` to clear) | `422` if wrong type / too long |
+| `imageUrl` | valid `http://` or `https://` URL (use `""` or `null` to clear) | `422` if not a valid URL |
+| `id`, any unknown field | Ignored. Sending `id` does **not** rename the resource. |  |
+
+**Body-level rule**: the request body must include **at least one** writable field. An empty body (`{}`) or a body containing only ignored fields fails with `400 EMPTY_UPDATE`. Rationale: a no-op `PUT` almost always means the client built the request wrong; failing loudly is cheaper than silent acceptance.
 
 ---
 
@@ -388,6 +417,33 @@ Empty response body.
 
 ---
 
+## Decisions Log — Schema Formalization
+
+- **Field that translated cleanly**: `name` → `String`. No ambiguity: required string with no default, no length constraint enforced at the DB level yet (the 60-char cap from the spec stays a validation-layer concern in the route, not a `@db.VarChar(60)` constraint). One-line, direct mapping.
+
+- **Field that required a spec update — sort of**: `id`. The spec already said "UUID v4, server-assigned", so the translation was unambiguous (`String @id @default(uuid())`), but the lab text's example used `Int @id @default(autoincrement())`. Choosing UUID over autoincrement was a real decision worth re-validating: UUIDs are wider (36 chars vs. a 4-byte int) and don't sort by insertion time, but they let the client generate IDs offline and don't leak row counts. The spec stands — no change needed.
+
+- **Constraint I added that wasn't in the original spec**: Modelled `species`, `sex`, and `size` as Prisma `enum` blocks (which become real Postgres `CREATE TYPE ... AS ENUM` types) instead of bare `String` columns. The spec described them as enums in prose ("One of: `dog`, `cat`, `rabbit`, `bird`, `other`"), but a `String` column would let the database accept `"dragon"` or `"DOG"` until the route happened to validate it. The enum makes the constraint structural — Postgres itself rejects out-of-set values, and Prisma generates a TypeScript union type so client code can't even compile a typo.
+
+- **What the schema enforces that the array didn't**: A lot, all at once. The in-memory array in [index.js](index.js) happily accepts `{ name: 123, age: "puppy", species: "dragon" }` because JavaScript objects have no shape. After migration, Postgres rejects any insert that's missing a required column, uses the wrong type, or supplies an enum value that isn't in the type — without a single line of validation code in the route. The validation rules table in the spec is still useful for *user-friendly* error messages (`{ "error": { "code": "VALIDATION_FAILED", ... } }` vs. a raw Postgres error), but the *structural* invariants are now defended by the database.
+
+---
+
+## Decisions Log — Input Validation
+
+- **Validation rule that was already in the spec**: The five required fields on `POST /pets` (`name`, `species`, `age`, `sex`, `size`) were already enumerated in the **Validation Rules — `POST /pets`** table. Implementation was a direct translation: walk that array, build a `missing` map of any field absent from `req.body`, return `400 MISSING_REQUIRED_FIELD` if the map is non-empty. The spec's example error body (with a `fields` map) became the literal response shape — no design decisions left to make at code-writing time.
+
+- **Validation rule I added to the spec before implementing**: There was no Validation Rules section for `PUT /pets/:id` at all — only an example `422` response. Before writing a line of code I added the **Validation Rules — `PUT /pets/:id`** table, decided partial-update semantics (no field required-on-update), and chose to reject empty-body PUTs with `400 EMPTY_UPDATE` since a no-op `PUT` is almost always a client bug. The implementation then mirrored the table.
+
+- **Edge case I didn't think about until implementing**: `if (!name)` is what the lab example uses, but it rejects `""`, `0`, `false`, and `null` all the same way — none of those are missing, they're invalid. The fix: separate the two failure modes. **Presence** checks (`field in body`) drive `400`; **shape** checks (`validateField`) drive `422`. So `POST /pets` with `{ "name": "", ... }` now returns `422 VALIDATION_FAILED { name: "must not be empty" }` instead of `400 MISSING_REQUIRED_FIELD`. Same final outcome for the user (the request fails), but the error code tells them whether to add the field or fix its value.
+
+- **Why these checks happen before the Prisma call**: Three reasons, in order of importance:
+  1. **Cheaper.** A round-trip to the database is ~10–100x slower than `if (!name)`. Rejecting bad requests in microseconds keeps the DB hot for valid traffic.
+  2. **Better error messages.** Postgres returns errors like `invalid input value for enum "Species": "dragon"` — accurate but useless to a frontend. The handler converts that intent into the spec's `422 VALIDATION_FAILED { species: "must be one of: dog, cat, ..." }` shape that the React client can render directly.
+  3. **Defense in depth.** The DB enforces the structural invariants (NOT NULL, enum membership, type) but doesn't know about the spec's semantic rules — `name` ≤ 60 chars, `age` ≤ 30, `imageUrl` must be HTTP(S). Those live in the handler. The handler is the only layer that sees the spec's full contract.
+
+---
+
 ## Decisions Log — CRUD Implementation
 
 - **Most interesting spec-vs-code moment**: My initial `GET /pets` returned a bare array (`res.json(pets)`), but the spec promised a paginated envelope `{ pets, total, limit, offset }`. Realizing the divergence forced a choice: drop the envelope from the spec, or wrap the array in code. I went with the envelope — `total` is genuinely useful for the eventual list UI, and an envelope leaves room to add `nextCursor` or `hasMore` later without breaking clients. Lesson: every "the response shape doesn't match" is a real design decision in disguise, not a typo to paper over.
@@ -442,3 +498,46 @@ Empty response body.
 - `GET /pets` ignores `species`, `limit`, and `offset` query params. Spec describes filtering and pagination; implementation always returns the full array with placeholder envelope values.
 
 These are tracked here so future-me can tell at a glance which parts of the spec are aspirational vs. enforced.
+
+---
+
+## Spec Reconciliation — After Prisma Refactor
+
+### Behavior that changed
+- **Missing-row detection moved from `null`/`undefined` to thrown exceptions.** `pets.find(...)` and `pets.findIndex(... === -1)` were the in-memory "not found" sentinels. Prisma's `update` and `delete` instead throw with `err.code === 'P2025'`. Added a `try / catch` in [index.js](index.js) on both `PUT /pets/:petId` and `DELETE /pets/:petId` that converts `P2025` into the spec's `{ error: { code: "NOT_FOUND", ... } }` envelope. Without the catch, the user would see Express's default 500 HTML error page — that's a real external-contract drift that the refactor would have silently introduced.
+- **Optional fields now default to `null`, not `""`.** The array-based `POST /pets` destructured with `breed = '', description = '', imageUrl = ''`, so a missing field round-tripped back as an empty string. The Prisma version forwards `undefined` to `prisma.pet.create`, which Postgres stores as `NULL`. The Data Model marks these fields as optional (`String?`), so `null` is the more honest representation of "absent" — but a `GET /pets/:id` on a newly-created pet now returns `"breed": null` rather than `"breed": ""`. Frontend code that treats `""` and `null` interchangeably will be fine; code that does `if (pet.breed === "")` won't be.
+- **Persistence model changed entirely.** Pets survive server restarts; the seed-on-startup behavior the array gave you is gone. The DB starts empty until seeded or POSTed to. This is the entire point of the refactor, not a regression — flagged here only because it changes the developer workflow ("`Ctrl+C` no longer wipes the data").
+- **`GET /pets`'s `limit: pets.length` stub got more dangerous.** With a 3-row array the stub was harmless. With a DB that can grow, a populated table returns `limit: <large number>` — which contradicts the spec's "default 50, max 100" promise. Same Lab-3 deferred work as before, but the consequence is now visible instead of theoretical.
+
+### Spec updates made
+- **No spec text was changed.** The Prisma refactor was deliberately invisible from the outside: every route returns the same status code with the same body shape as the in-memory version (404 envelopes preserved via `P2025` handling; success envelopes unchanged). The contract is the same contract.
+- One implementation note worth recording in case it surfaces in a future debugging session: **Prisma's `P2025` is the "operation depends on a record that doesn't exist" code**, surfaced both for `update` and `delete` against missing rows. We rely on it in two places ([index.js](index.js) `PUT` and `DELETE`). If a future Prisma version renames or restructures error codes, those two routes are the first places to check.
+
+### Validation still deferred
+- The Lab 3 work listed above (request validation on `POST`/`PUT`, query-param parsing on `GET /pets`) is unchanged by the refactor. **One bonus**: the Prisma enums (`Species`, `Sex`, `Size`) now reject out-of-set values at the database layer, so a `POST /pets` with `"species": "dragon"` produces a Prisma error instead of silently persisting. The current code lets that Prisma error become a 500 — converting it to the spec's `422 VALIDATION_FAILED` envelope is Lab-3 work, but the structural defense is already in place.
+
+---
+
+## Spec Reconciliation — Lab 3 Complete
+
+### System state
+- **Database**: Prisma + PostgreSQL. `Pet` model with `Species` / `Sex` / `Size` enums. Migration: `init_pets_table` ([prisma/schema.prisma](prisma/schema.prisma)).
+- **Routes**: 5 CRUD endpoints (`GET /pets`, `GET /pets/:id`, `POST /pets`, `PUT /pets/:id`, `DELETE /pets/:id`) plus a health check and two practice routes.
+- **Validation**: Required-field presence checks on `POST /pets` (`400 MISSING_REQUIRED_FIELD`). Per-field shape/range/enum checks on both `POST` and `PUT` via a shared `validateField()` helper (`422 VALIDATION_FAILED`). Empty-body rejection on `PUT` (`400 EMPTY_UPDATE`). 404 envelope on `PUT`/`DELETE` against missing ids (via `P2025` catch).
+
+### Final gap report
+- **Closed: trimming was advertised but not persisted.** Spec said `name` is "1–60 characters after trimming", but the handler only trimmed the value *for the length check* — the untrimmed original was stored. So `POST /pets` with `name: "  Biscuit  "` succeeded and persisted the leading/trailing spaces. **Resolved** in code: both `POST /pets` and `PUT /pets/:id` now `name.trim()` before handing off to Prisma. The spec didn't need to change — it already promised this behavior; the code is what was wrong.
+- **Open and explicitly documented: `GET /pets` query-param contract is aspirational.** The spec describes `species`, `limit`, and `offset` query params with default-50/max-100 pagination semantics. The handler ignores all three and returns the full `findMany()` result with `limit: pets.length, offset: 0`. This is the only remaining gap between the spec and the code. **Choice**: keep the spec aspirational rather than weaken it to match the stub — pagination is a one-evening feature when the frontend needs it, and the contract is the right shape to converge to.
+- **Open and explicitly documented: enum violations on `POST`/`PUT` are caught in the handler before they reach Prisma, but if `validateField` ever falls behind the schema (new species added, etc.), a Prisma `P2003`/enum error would currently surface as a 500.** The handler's enum list (`SPECIES`, `SEXES`, `SIZES`) and the schema's `enum` blocks must be edited together — there's no single source of truth. Tolerable for a 3-enum system; would warrant a code-gen step if the count grew.
+
+### What changed most from the original Lab 1 spec
+The Lab 1 spec was **just a route contract** — five routes, request bodies, response bodies, error bodies. Eight labs later, the same file is:
+
+- A **route contract** (unchanged in shape from Lab 1, but with `400`/`422`/`404` cases filled in and tightened across iterations).
+- A **data model** (the field-by-field table that didn't exist in Lab 1).
+- An **error envelope contract** (`{ error: { code, message, fields? } }`) shared by every error response on every route.
+- A **validation rules contract** (per-route tables for `POST` and `PUT` that the `validateField()` helper directly translates).
+- Five **Decisions Log sections** (API contract, data model, schema formalization, input validation, CRUD implementation) recording *why* the contract looks the way it does.
+- Three **Spec Reconciliation sections** (Lab 1, Lab 2, after Prisma refactor, and now Lab 3 complete) recording every time the spec and code drifted and how it was resolved.
+
+The most load-bearing change: the spec went from describing what the routes *return* to describing what the system *guarantees*. The Prisma schema enforces the structural invariants (NOT NULL, enum membership, type); the route handlers enforce the semantic invariants (length, range, URL scheme); the spec is the only place that describes them as a single coherent contract. That's the document a React developer can build against without reading a single line of [index.js](index.js) — which was the goal in Lab 1, and is finally true now.
